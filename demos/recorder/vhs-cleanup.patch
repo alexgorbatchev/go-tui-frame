@@ -1,0 +1,363 @@
+--- a/vhs.go
++++ b/vhs.go
+@@ -13,6 +13,7 @@
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/go-rod/rod"
+@@ -35,7 +36,9 @@
+ 	tty            *exec.Cmd
+ 	totalFrames    int
+ 	currentFrame   int64
+-	close          func() error
++	launcher       *launcher.Launcher
++	browserDir     string
++	ttyDone        chan error
+ 	KeyLogger      *KeyLogger
+ 	OverlayEvents  []OverlayEvent
+ 	keycapsEnabled bool
+@@ -133,7 +136,7 @@
+ }
+ 
+ // Start starts ttyd, browser and everything else needed to create the gif.
+-func (vhs *VHS) Start() error {
++func (vhs *VHS) Start(ctx context.Context) error {
+ 	vhs.mutex.Lock()
+ 	defer vhs.mutex.Unlock()
+ 
+@@ -147,21 +150,32 @@
+ 		return fmt.Errorf("could not start tty: %w", err)
+ 	}
+ 
++	vhs.ttyDone = make(chan error, 1)
++	go func() { vhs.ttyDone <- vhs.tty.Wait() }()
++
++	var err error
++	vhs.browserDir, err = os.MkdirTemp("", "vhs-browser-")
++	if err != nil {
++		return fmt.Errorf("create browser profile: %w", err)
++	}
+ 	path, _ := launcher.LookPath()
+ 	enableNoSandbox := os.Getenv("VHS_NO_SANDBOX") != ""
+-	u, err := launcher.New().Leakless(false).Bin(path).NoSandbox(enableNoSandbox).Launch()
++	vhs.launcher = launcher.New().Context(ctx).Leakless(false).Bin(path).NoSandbox(enableNoSandbox).UserDataDir(vhs.browserDir)
++	u, err := vhs.launcher.Launch()
+ 	if err != nil {
+ 		return fmt.Errorf("could not launch browser: %w", err)
+ 	}
+-	browser := rod.New().ControlURL(u).MustConnect()
++	browser := rod.New().Context(ctx).ControlURL(u)
++	if err := browser.Connect(); err != nil {
++		return fmt.Errorf("connect browser: %w", err)
++	}
++	vhs.browser = browser
+ 	page, err := browser.Page(proto.TargetCreateTarget{URL: fmt.Sprintf("http://localhost:%d", port)})
+ 	if err != nil {
+ 		return fmt.Errorf("could not open ttyd: %w", err)
+ 	}
+ 
+-	vhs.browser = browser
+ 	vhs.Page = page
+-	vhs.close = vhs.browser.Close
+ 	vhs.started = true
+ 	return nil
+ }
+@@ -206,22 +220,67 @@
+ 	_ = os.MkdirAll(vhs.Options.Video.Input, 0o750)
+ }
+ 
+-const cleanupWaitTime = 100 * time.Millisecond
+-
+-// Terminate cleans up a VHS instance and terminates the go-rod browser and ttyd
+-// processes.
+-//
+-//nolint:wrapcheck
+-func (vhs *VHS) terminate() error {
+-	// Give some time for any commands executed (such as `rm`) to finish.
+-	//
+-	// If a user runs a long running command, they must sleep for the required time
+-	// to finish.
+-	time.Sleep(cleanupWaitTime)
+-
+-	// Tear down the processes we started.
+-	vhs.browser.MustClose()
+-	return vhs.tty.Process.Kill()
++// close stops consumers before frame and profile cleanup. Browser closure lets
++// ttyd signal and reap its PTY shell through its native --once lifecycle.
++func (vhs *VHS) close() error {
++	const grace = 5 * time.Second
++	var errs []error
++	if vhs.browser != nil {
++		ctx, cancel := context.WithTimeout(context.Background(), grace)
++		err := vhs.browser.Context(ctx).Close()
++		cancel()
++		if err != nil && vhs.launcher != nil {
++			vhs.launcher.Kill()
++		}
++	}
++	if vhs.launcher != nil && vhs.launcher.PID() != 0 {
++		done := make(chan struct{})
++		go func() { vhs.launcher.Cleanup(); close(done) }()
++		select {
++		case <-done:
++		case <-time.After(grace):
++			vhs.launcher.Kill()
++			select {
++			case <-done:
++			case <-time.After(grace):
++				errs = append(errs, errors.New("browser did not exit; preserving recording scratch"))
++			}
++		}
++	}
++	if vhs.ttyDone != nil {
++		select {
++		case err := <-vhs.ttyDone:
++			if err != nil {
++				errs = append(errs, fmt.Errorf("ttyd exit: %w", err))
++			}
++		case <-time.After(grace):
++			if err := vhs.tty.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
++				errs = append(errs, err)
++			}
++			select {
++			case err := <-vhs.ttyDone:
++				if err != nil {
++					errs = append(errs, fmt.Errorf("ttyd shutdown: %w", err))
++				}
++			case <-time.After(grace):
++				if err := vhs.tty.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
++					errs = append(errs, err)
++				}
++				select {
++				case <-vhs.ttyDone:
++				case <-time.After(grace):
++					errs = append(errs, errors.New("ttyd did not exit after kill"))
++				}
++				errs = append(errs, errors.New("ttyd required forced termination; preserving recording scratch"))
++			}
++		}
++	}
++	if len(errs) == 0 && vhs.browserDir != "" {
++		if err := os.RemoveAll(vhs.browserDir); err != nil {
++			errs = append(errs, err)
++		}
++	}
++	return errors.Join(errs...)
+ }
+ 
+ // Cleanup individual frames.
+@@ -350,8 +409,6 @@
+ 		for {
+ 			select {
+ 			case <-ctx.Done():
+-				_ = vhs.terminate()
+-
+ 				// Save total # of frames for offset calculation
+ 				vhs.totalFrames = counter
+ 
+--- a/evaluator.go
++++ b/evaluator.go
+@@ -6,6 +6,7 @@
+ 	"io"
+ 	"log"
+ 	"os"
++	"sync"
+ 
+ 	"github.com/charmbracelet/vhs/lexer"
+ 	"github.com/charmbracelet/vhs/parser"
+@@ -18,7 +19,7 @@
+ 
+ // Evaluate takes as input a tape string, an output writer, and an output file
+ // and evaluates all the commands within the tape string and produces a GIF.
+-func Evaluate(ctx context.Context, tape string, out io.Writer, opts ...EvaluatorOption) []error {
++func Evaluate(ctx context.Context, tape string, out io.Writer, opts ...EvaluatorOption) (result []error) {
+ 	l := lexer.New(tape)
+ 	p := parser.New(l)
+ 
+@@ -29,6 +30,26 @@
+ 	}
+ 
+ 	v := New()
++	defer func() {
++		if err := v.close(); err != nil {
++			result = append(result, err)
++			return
++		}
++		if v.Options.Video.Output.Frames != "" && len(result) == 0 {
++			if err := os.Rename(v.Options.Video.Input, v.Options.Video.Output.Frames); err != nil {
++				result = append(result, err)
++			}
++		}
++		if err := v.Cleanup(); err != nil {
++			result = append(result, err)
++		}
++	}()
++	input, err := os.MkdirTemp("", "vhs-frames-")
++	if err != nil {
++		return []error{err}
++	}
++	v.Options.Video.Input = input
++	v.Options.Screenshot.input = input
+ 	for _, cmd := range cmds {
+ 		if cmd.Type == token.SET && cmd.Options == "Shell" || cmd.Type == token.ENV {
+ 			err := Execute(cmd, &v)
+@@ -39,15 +60,14 @@
+ 	}
+ 
+ 	// Start things up
+-	if err := v.Start(); err != nil {
++	if err := v.Start(ctx); err != nil {
+ 		return []error{err}
+ 	}
+-	defer func() { _ = v.close() }()
+ 
+ 	// Let's wait until we can access the window.term variable.
+ 	//
+ 	// This is necessary because some SET commands modify the terminal.
+-	err := v.Page.Wait(rod.Eval("() => window.term != undefined"))
++	err = v.Page.Wait(rod.Eval("() => window.term != undefined"))
+ 	if err != nil {
+ 		return []error{err}
+ 	}
+@@ -117,25 +137,14 @@
+ 	// Start key logging
+ 	v.KeyLogger.Start(&v.currentFrame, v.Options.Video.Framerate)
+ 
+-	// Clean up temporary files at the end.
+-	defer func() {
+-		if v.Options.Video.Output.Frames != "" {
+-			// Move the frames to the output directory.
+-			_ = os.Rename(v.Options.Video.Input, v.Options.Video.Output.Frames)
+-		}
+-
+-		_ = v.Cleanup()
+-	}()
+-
+-	teardown := func() {
+-		// Stop recording frames.
+-		cancel()
+-		// Read from channel to ensure recorder is done.
+-		<-ch
+-	}
++	var stopped sync.Once
++	recordDone := make(chan struct{})
++	teardown := func() { stopped.Do(func() { cancel(); <-recordDone }) }
++	defer teardown()
+ 
+ 	// Log errors from the recording process.
+ 	go func() {
++		defer close(recordDone)
+ 		for err := range ch {
+ 			log.Print(err.Error())
+ 		}
+@@ -184,6 +193,9 @@
+ 		opt(&v)
+ 	}
+ 
++	if err := ctx.Err(); err != nil {
++		return []error{err}
++	}
+ 	teardown()
+ 
+ 	// Generate caption/overlay ASS file
+--- a/video.go
++++ b/video.go
+@@ -28,16 +28,6 @@
+ 	gif  = ".gif"
+ )
+ 
+-// randomDir returns a random temporary directory to be used for storing frames
+-// from screenshots of the terminal.
+-func randomDir() string {
+-	tmp, err := os.MkdirTemp(os.TempDir(), "vhs")
+-	if err != nil {
+-		log.Printf("Error creating temporary directory: %v", err)
+-	}
+-	return tmp
+-}
+-
+ // VideoOutputs is a mapping from file type to file path for all video outputs
+ // of VHS.
+ type VideoOutputs struct {
+@@ -71,7 +61,6 @@
+ func DefaultVideoOptions() VideoOptions {
+ 	return VideoOptions{
+ 		Framerate:       defaultFramerate,
+-		Input:           randomDir(),
+ 		MaxColors:       defaultMaxColors,
+ 		Output:          VideoOutputs{GIF: "", WebM: "", MP4: "", Frames: ""},
+ 		PlaybackSpeed:   defaultPlaybackSpeed,
+--- a/cleanup_test.go
++++ b/cleanup_test.go
+@@ -0,0 +1,68 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestCleanup(t *testing.T) {
++	for _, tc := range []struct {
++		name, tape string
++		cancel     bool
++		wantError  bool
++	}{
++		{name: "invalid shell", tape: "Set Shell unsupported\nSleep 1s", wantError: true},
++		{name: "missing executable", tape: "Require vhs-cleanup-nonexistent-command\nSleep 1s", wantError: true},
++		{name: "success", tape: "Set Width 320\nSet Height 240\nSet Padding 0\nSet Framerate 4\nSleep 600ms"},
++		{name: "cancel", tape: "Set Width 320\nSet Height 240\nSet Padding 0\nSet Framerate 4\nSleep 600ms", cancel: true, wantError: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			// A native test-owned parent makes attribution exact; no shared temp scan.
++			root := t.TempDir()
++			t.Setenv("TMPDIR", root)
++			sentinel := filepath.Join(root, "unrelated")
++			if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
++				t.Fatal(err)
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++			defer cancel()
++			var out io.Writer = io.Discard
++			if tc.cancel {
++				out = cancelOnSleep{cancel: cancel}
++			}
++			errs := Evaluate(ctx, tc.tape, out)
++			if (len(errs) > 0) != tc.wantError {
++				t.Fatalf("errors: %v", errs)
++			}
++			if tc.cancel && !errors.Is(errors.Join(errs...), context.Canceled) {
++				t.Fatalf("expected recording cancellation, got %v", errs)
++			}
++			entries, err := os.ReadDir(root)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(entries) != 1 || entries[0].Name() != "unrelated" {
++				t.Fatalf("runtime artifacts remain: %v (errors: %v)", entries, errs)
++			}
++			if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
++				t.Fatalf("unrelated file changed: %q, %v", data, err)
++			}
++		})
++	}
++}
++
++// Cancel only after setup and capture have started, at the final tape command.
++type cancelOnSleep struct{ cancel context.CancelFunc }
++
++func (w cancelOnSleep) Write(p []byte) (int, error) {
++	if strings.Contains(string(p), "Sleep") {
++		w.cancel()
++	}
++	return len(p), nil
++}

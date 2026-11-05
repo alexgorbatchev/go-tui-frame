@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Runtime files follow the platform's temporary-directory default. The shell
+# waits for the foreground wrapper before running traps and removing its state.
+state=$(mktemp -d "${TMPDIR:-/tmp}/tui-frame-yazi.XXXXXXXX")
+trap 'rm -r -- "$state"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 143' TERM
+unset NO_COLOR
+YAZI_CONFIG_HOME="$PWD/demos/yazi" XDG_CACHE_HOME="$state/cache" XDG_STATE_HOME="$state/state" XDG_RUNTIME_DIR="$state" \
+    ./bin/tui-frame -- yazi demos/fixtures/workspace/welcome.md

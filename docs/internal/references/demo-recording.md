@@ -1,6 +1,6 @@
 ---
 created_on: 2026-10-02 14:14
-last_modified: 2026-10-06 14:27
+last_modified: 2026-11-05 15:47
 status: current
 ---
 
@@ -36,45 +36,69 @@ so the recording can show each held/released phase. `CaptionOn`/`CaptionOff`
 control the overlay; hiding recording also clears it.
 Its normal canvas capture remains available when the environment switch is unset.
 
-These are isolated recording dependencies. Sources and caches stay under `.tmp`,
-the VHS executable stays under `bin`, and the wrapper's Go dependencies and
-installed VHS/ttyd executables are unchanged.
+Recorder sources, downloaded dependencies, and compiled tools stay in a unique
+`.cache/demo-recorder.*` directory. Keep that directory for reuse. Build commands
+use `scripts/with-build-scratch`, which allocates and removes one owned `.tmp`
+child after the foreground command exits, including failure and trapped signals.
+Tests and recordings inherit the platform's native temporary-directory defaults.
+The cleanup patch closes and waits for the browser and ttyd before removing its
+owned profile and captures, including early errors and cancellation. Yazi's
+launcher separately owns and removes its native temporary cache, state, and
+runtime socket directory through Yazi's XDG environment settings.
+If shutdown cannot be confirmed, the recorder reports an error and preserves
+the captures for investigation.
 
 ## Build the recorder
 
-Use a fresh `.tmp/demo-recorder` directory; do not apply patches twice to an
-existing source tree. Download pinned archives and verify them before extraction:
+1. Start from the repository root in a dedicated Bash shell. Create a fresh cache
+   directory so repeated or concurrent builds never patch another build's sources. Keep
+   `recorder_dir` set for the remaining steps; in a later shell set it to the
+   absolute path printed here to reuse this recorder.
 
 ```sh
-mkdir -p .tmp/demo-recorder/vhs .tmp/demo-recorder/ttyd bin
-curl -fsSL https://codeload.github.com/charmbracelet/vhs/tar.gz/443981b2c125c35050f9fe8de15b660a9653bc84 -o .tmp/demo-recorder/vhs.tar.gz
-curl -fsSL https://codeload.github.com/tsl0922/ttyd/tar.gz/2922cb89f518bae4d0fcf4d757a7419638fc71fc -o .tmp/demo-recorder/ttyd.tar.gz
-printf '%s\n' 'a11d1a487e92c55134821a48be26265c0e2d9f09d82b9e6dc8d68dce4430cbc3  .tmp/demo-recorder/vhs.tar.gz' 'c9d926236ae429e61927eabf5a3c6b03f48be5e8c4c414ee51952b9061bbc835  .tmp/demo-recorder/ttyd.tar.gz' | shasum -a 256 --check
-tar -xzf .tmp/demo-recorder/vhs.tar.gz --strip-components=1 -C .tmp/demo-recorder/vhs
-tar -xzf .tmp/demo-recorder/ttyd.tar.gz --strip-components=1 -C .tmp/demo-recorder/ttyd
-patch -p1 -d .tmp/demo-recorder/vhs < demos/recorder/vhs-screen.patch
-patch -p1 -d .tmp/demo-recorder/ttyd < demos/recorder/ttyd-kitty.patch
-cp demos/recorder/bun.lock .tmp/demo-recorder/ttyd/html/bun.lock
+set -euo pipefail
+root="$PWD"
+mkdir -p "$root/.cache"
+recorder_dir=$(mktemp -d "$root/.cache/demo-recorder.XXXXXXXX")
+printf '%s\n' "$recorder_dir"
+mkdir "$recorder_dir/vhs" "$recorder_dir/ttyd" "$recorder_dir/bin"
+curl -fsSL https://codeload.github.com/charmbracelet/vhs/tar.gz/443981b2c125c35050f9fe8de15b660a9653bc84 -o "$recorder_dir/vhs.tar.gz"
+curl -fsSL https://codeload.github.com/tsl0922/ttyd/tar.gz/2922cb89f518bae4d0fcf4d757a7419638fc71fc -o "$recorder_dir/ttyd.tar.gz"
+printf '%s  %s\n' a11d1a487e92c55134821a48be26265c0e2d9f09d82b9e6dc8d68dce4430cbc3 "$recorder_dir/vhs.tar.gz" c9d926236ae429e61927eabf5a3c6b03f48be5e8c4c414ee51952b9061bbc835 "$recorder_dir/ttyd.tar.gz" | shasum -a 256 --check
+tar -xzf "$recorder_dir/vhs.tar.gz" --strip-components=1 -C "$recorder_dir/vhs"
+tar -xzf "$recorder_dir/ttyd.tar.gz" --strip-components=1 -C "$recorder_dir/ttyd"
+patch -p1 -d "$recorder_dir/vhs" < demos/recorder/vhs-screen.patch
+patch -p1 -d "$recorder_dir/vhs" < demos/recorder/vhs-cleanup.patch
+patch -p1 -d "$recorder_dir/ttyd" < demos/recorder/ttyd-kitty.patch
+cp demos/recorder/bun.lock "$recorder_dir/ttyd/html/bun.lock"
 ```
 
-The added encoding tests use an upstream PNG stored in Git LFS. Fetch its actual
-contents rather than the pointer in the source archive:
+2. Fetch the actual upstream PNG used by the encoding tests. The source archive
+   contains a Git LFS pointer. Verify its contents before running the tests.
 
 ```sh
-curl -fsSL https://media.githubusercontent.com/media/charmbracelet/vhs/443981b2c125c35050f9fe8de15b660a9653bc84/examples/demo.png -o .tmp/demo-recorder/vhs/examples/demo.png
-printf '%s\n' 'dba734975fb549ff46ed4329bae2e551b2560a708dce6273b654ffc9da4266f5  .tmp/demo-recorder/vhs/examples/demo.png' | shasum -a 256 --check
-export TMPDIR="$PWD/.tmp"
+curl -fsSL https://media.githubusercontent.com/media/charmbracelet/vhs/443981b2c125c35050f9fe8de15b660a9653bc84/examples/demo.png -o "$recorder_dir/vhs/examples/demo.png"
+printf '%s  %s\n' dba734975fb549ff46ed4329bae2e551b2560a708dce6273b654ffc9da4266f5 "$recorder_dir/vhs/examples/demo.png" | shasum -a 256 --check
+```
+
+3. Build the terminal frontend, then test and build the recorder against it.
+   Run each block only after the previous one succeeds. Do not export a shared
+   `TMPDIR` or `GOTMPDIR` for this shell.
+
+```sh
 (
-  cd .tmp/demo-recorder/vhs
-  go test -race ./...
-  go vet ./...
-  go build -trimpath -ldflags '-X main.Version=pr719-443981b-keycaps' -o ../../../bin/vhs-captions-kitty .
+  set -eu
+  cd "$recorder_dir/ttyd/html"
+  "$root/scripts/with-build-scratch" bun install --ignore-scripts --frozen-lockfile
+  "$root/scripts/with-build-scratch" bun x tsc --noEmit
+  "$root/scripts/with-build-scratch" bun run inline
 )
 (
-  cd .tmp/demo-recorder/ttyd/html
-  bun install --ignore-scripts --frozen-lockfile
-  bun x tsc --noEmit
-  bun run inline
+  set -eu
+  cd "$recorder_dir/vhs"
+  VHS_SCREEN_CAPTURE=true VHS_TTYD_INDEX="$recorder_dir/ttyd/html/dist/inline.html" go test -race ./...
+  "$root/scripts/with-build-scratch" go vet ./...
+  "$root/scripts/with-build-scratch" go build -trimpath -ldflags '-X main.Version=pr719-443981b-keycaps' -o "$recorder_dir/bin/vhs-captions-kitty" .
 )
 ```
 
@@ -86,9 +110,15 @@ Upstream license notices accompany the patches in [demos/recorder](../../../demo
 
 ## Render and verify
 
+1. Validate and render from the repository root. This deliberately replaces
+   `assets/demo.gif`; use `-o /absolute/path/to/another.gif` for an independent
+   recording and inspect that same path with `ffprobe`. Concurrent recordings
+   must choose different output paths.
+
 ```sh
-./bin/vhs-captions-kitty validate demos/yazi.tape
-TMPDIR="$PWD/.tmp" VHS_PUBLISH=false VHS_SCREEN_CAPTURE=true VHS_KEYCAPS=true VHS_TTYD_INDEX="$PWD/.tmp/demo-recorder/ttyd/html/dist/inline.html" ./bin/vhs-captions-kitty demos/yazi.tape
+test -r demos/yazi.tape
+"$recorder_dir/bin/vhs-captions-kitty" validate demos/yazi.tape
+VHS_PUBLISH=false VHS_SCREEN_CAPTURE=true VHS_KEYCAPS=true VHS_TTYD_INDEX="$recorder_dir/ttyd/html/dist/inline.html" "$recorder_dir/bin/vhs-captions-kitty" demos/yazi.tape
 ffprobe -v error -show_entries stream=width,height,nb_frames:format=duration,size -of json assets/demo.gif
 ```
 
@@ -101,7 +131,13 @@ Browser margins are relative to the captured terminal screen; the GIF also has
 18 pixels of outer padding. The tape sends Ctrl+B as a native chord and types
 each digit after it.
 
-Inspect representative GIF frames after rendering, including a visible key,
+2. Inspect representative GIF frames after rendering, including a visible key,
 both border states, and the final Signal bar. Font or browser changes can affect
 geometry, glyph coverage, and capture timing even when tape parsing succeeds.
-The tested environment is macOS arm64; no Linux recording claim is made.
+The original recording environment is macOS arm64. The complete tape and
+cancellation cleanup also run on Linux amd64 with fallback fonts, but missing
+Menlo/Maple glyphs prevent that output from being a visual replacement.
+
+3. Keep the selected recorder cache while it has consumers. When retiring it,
+   stop those consumers and remove only that exact `recorder_dir`. Never remove
+   `.tmp`, `.cache`, or another recording's directory to clean this workflow.

@@ -28,8 +28,8 @@ Env COLORTERM "truecolor"
 Env VHS_PUBLISH "false"
 
 Hide
-# Yazi accepts absolute configuration paths. Keep caches/state in the repo too.
-Type@0ms 'unset NO_COLOR; export YAZI_CONFIG_HOME="$PWD/demos/yazi" XDG_CACHE_HOME="$PWD/.tmp/vhs-yazi/cache" XDG_STATE_HOME="$PWD/.tmp/vhs-yazi/state"; ./bin/tui-frame -- yazi demos/fixtures/workspace/welcome.md'
+# Each invocation owns and cleans its native temporary cache/state directory.
+Type@0ms 'PS1="> "; bash demos/recorder/run-yazi'
 Enter
 Wait+Screen /Yazi: workspace/
 Wait+Screen /The border toggles and Yazi resizes\./
